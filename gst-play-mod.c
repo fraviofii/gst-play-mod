@@ -24,16 +24,12 @@
 #include <gst/audio/audio.h>
 #include <gst/video/video.h>
 #include <gst/math-compat.h>
-#include <xcb/xcb.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <glib/gprintf.h>
-
-#include <dbus/dbus.h>
-#include <dbus/dbus-glib-lowlevel.h>
 
 #define PROGRAM_NAME "gst-play-mod"
 #define VERSION_STRING "1.0"
@@ -42,9 +38,6 @@
 
 GST_DEBUG_CATEGORY (play_debug);
 #define GST_CAT_DEFAULT play_debug
-
-#define INTERFACE_NAME "com.noisolation.MediaPlayer"
-#define OBJECT_PATH "/com/noisolation/MediaPlayer"
 
 typedef enum
 {
@@ -100,211 +93,16 @@ static gboolean quiet = FALSE;
 
 static gboolean play_bus_msg (GstBus * bus, GstMessage * msg, gpointer data);
 static gboolean play_next (GstPlay * play);
-static gboolean play_prev (GstPlay * play);
 static gboolean play_timeout (gpointer user_data);
 static void play_about_to_finish (GstElement * playbin, gpointer user_data);
 static void play_reset (GstPlay * play);
 static void play_set_relative_volume (GstPlay * play, gdouble volume_step);
 static void play_set_playback_rate (GstPlay * play, gdouble rate);
-static void play_set_relative_playback_rate (GstPlay * play, gdouble rate_step, gboolean reverse_direction);
-static void play_switch_trick_mode (GstPlay * play);
-static void play_cycle_track_selection (GstPlay * play, GstPlayTrackType track_type);
-static void play_toggle_audio_mute (GstPlay * play);
 static gboolean play_do_seek (GstPlay * play, gint64 pos, gdouble rate, GstPlayTrickMode mode);
-static void toggle_paused (GstPlay * play);
-static void relative_seek (GstPlay * play, gdouble percent);
 
 /* *INDENT-OFF* */
 static void gst_play_printf (const gchar * format, ...) G_GNUC_PRINTF (1, 2);
 /* *INDENT-ON* */
-
-static DBusHandlerResult
-server_message_handler (DBusConnection *conn, DBusMessage *message, void *user_data)
-{
-  DBusError err;
-  GstPlay *play = (GstPlay *) user_data;
-  gboolean quit = FALSE;
-
-  gst_printerr ("Got D-Bus request: %s.%s on %s\n",
-    dbus_message_get_interface (message),
-    dbus_message_get_member (message),
-    dbus_message_get_path (message));
-
-  dbus_error_init (&err);
-
-  if (dbus_message_is_signal (message, INTERFACE_NAME, "Quit")) {
-    quit = TRUE;
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "TogglePaused")) {
-    toggle_paused (play);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "PlayNext")) {
-    if (!play_next (play)) {
-      gst_print ("\n%s\n", "Reached end of play list.");
-      quit = TRUE;
-    }
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "PlayPrevious")) {
-    play_prev (play);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "IncreasePlaybackRate")) {
-    if (play->rate > -0.2 && play->rate < 0.0)
-      play_set_relative_playback_rate (play, 0.0, TRUE);
-    else if (ABS (play->rate) < 2.0)
-      play_set_relative_playback_rate (play, 0.1, FALSE);
-    else if (ABS (play->rate) < 4.0)
-      play_set_relative_playback_rate (play, 0.5, FALSE);
-    else
-      play_set_relative_playback_rate (play, 1.0, FALSE);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "DecreasePlaybackRate")) {
-    if (play->rate > 0.0 && play->rate < 0.20)
-      play_set_relative_playback_rate (play, 0.0, TRUE);
-    else if (ABS (play->rate) <= 2.0)
-      play_set_relative_playback_rate (play, -0.1, FALSE);
-    else if (ABS (play->rate) <= 4.0)
-      play_set_relative_playback_rate (play, -0.5, FALSE);
-    else
-      play_set_relative_playback_rate (play, -1.0, FALSE);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ChangePlaybackDirection")) {
-    play_set_relative_playback_rate (play, 0.0, TRUE);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ToggleTrickMode")) {
-    play_switch_trick_mode (play);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ChangeAudioTrack")) {
-    play_cycle_track_selection (play, GST_PLAY_TRACK_TYPE_AUDIO);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ChangeVideoTrack")) {
-    play_cycle_track_selection (play, GST_PLAY_TRACK_TYPE_VIDEO);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ChangeSubtitleTrack")) {
-    play_cycle_track_selection (play, GST_PLAY_TRACK_TYPE_SUBTITLE);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "SeekToBeginning")) {
-    play_do_seek (play, 0, play->rate, play->trick_mode);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "ToggleAudioMute")) {
-    play_toggle_audio_mute (play);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "IncreaseAudioVolume")) {
-    play_set_relative_volume (play, +1.0 / VOLUME_STEPS);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "DecreaseAudioVolume")) {
-    play_set_relative_volume (play, -1.0 / VOLUME_STEPS);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "SeekRight")) {
-    relative_seek (play, +0.08);
-  } else if (dbus_message_is_signal (message, INTERFACE_NAME, "SeekLeft")) {
-    relative_seek (play, +0.08);
-	} else {
-		return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
-  }
-
-  if (dbus_error_is_set (&err)) {
-    dbus_error_free (&err);
-  }
-
-  if (quit) {
-      gst_printerr ("Server exiting...\n");
-      g_main_loop_quit (play->loop);
-  }
-
-  return DBUS_HANDLER_RESULT_HANDLED;
-}
-
-static gboolean
-server_setup(GstPlay *play)
-{
-  DBusConnection *connection;
-  DBusError error;
-  int rv;
-
-  dbus_error_init (&error);
-
-  connection = dbus_bus_get(DBUS_BUS_SESSION, &error);
-  if (!connection) {
-    gst_printerr ("Failed to get a session DBus connection: %s\n", error.message);
-    dbus_error_free (&error);
-    return FALSE;
-  }
-
-  rv = dbus_bus_request_name(connection, INTERFACE_NAME, DBUS_NAME_FLAG_REPLACE_EXISTING , &error);
-  if (rv != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
-    gst_printerr ("Failed to request name on bus: %s\n", error.message);
-    dbus_error_free (&error);
-    return FALSE;
-  }
-
-  dbus_bus_add_match (connection, "type='signal',interface='com.noisolation.MediaPlayer'", &error);
-  if (dbus_error_is_set (&error)) {
-    gst_printerr ("Failed to add match: %s\n", error.message);
-    dbus_error_free (&error);
-    return FALSE;
-  }
-
-  if (!dbus_connection_add_filter (connection, server_message_handler, play, NULL)) {
-    gst_printerr ("Failed to add filter: %s\n", error.message);
-    dbus_error_free (&error);
-    return FALSE;
-  }
-
-  dbus_connection_setup_with_g_main (connection, NULL);
-
-  return TRUE;
-}
-
-static void
-client_send_signal(const char * signal)
-{
-  DBusConnection *connection;
-  DBusMessage *message;
-  DBusError error;
-
-  dbus_error_init (&error);
-
-  connection = dbus_bus_get (DBUS_BUS_SESSION, &error);
-
-  if (!connection) {
-    gst_printerr (" Failed to connect to the D-BUS daemon: %s", error.message);
-    dbus_error_free (&error);
-    return;
-  }
-
-  message = dbus_message_new_signal (OBJECT_PATH, INTERFACE_NAME, signal);
-  if (!message) {
-    gst_printerr("Error creating DBus message\n");
-    dbus_connection_unref(connection);
-    return;
-  }
-
-  if (!dbus_connection_send (connection, message, NULL)) {
-    gst_printerr (" Failed to send signal");
-    dbus_error_free (&error);
-    dbus_message_unref (message);
-    dbus_connection_unref (connection);
-    return;
-  }
-
-  dbus_connection_flush (connection);
-  dbus_message_unref (message);
-  dbus_connection_unref (connection);
-
-  gst_print (" Signal sendt: %s\n", signal);
-}
-
-static void
-create_window (GstBus * bus, GstMessage * message, GstPipeline * pipeline)
-{
-  xcb_connection_t *connection;
-  xcb_screen_t     *screen;
-  xcb_window_t     window;
-  uint32_t         values[2];
-
-  connection = xcb_connect (NULL, NULL);
-  screen = xcb_setup_roots_iterator (xcb_get_setup (connection)).data;
-  window = xcb_generate_id(connection);
-
-  values[0] = screen->black_pixel;
-  values[1] = XCB_EVENT_MASK_EXPOSURE;
-
-  xcb_create_window (connection, XCB_COPY_FROM_PARENT, window, screen->root,
-    0, 0, screen->width_in_pixels, screen->height_in_pixels, 0,
-    XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual,
-    XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK, values);
-
-  xcb_map_window (connection, window);
-  xcb_flush (connection);
-
-  gst_video_overlay_set_window_handle (
-    GST_VIDEO_OVERLAY (GST_MESSAGE_SRC (message)), window);
-}
 
 static void
 gst_play_printf (const gchar * format, ...)
@@ -481,30 +279,10 @@ play_set_relative_volume (GstPlay * play, gdouble volume_step)
   gst_print ("                  \n");
 }
 
-static void
-play_toggle_audio_mute (GstPlay * play)
-{
-  gboolean mute;
-
-  mute = gst_stream_volume_get_mute (GST_STREAM_VOLUME (play->playbin));
-
-  mute = !mute;
-  gst_stream_volume_set_mute (GST_STREAM_VOLUME (play->playbin), mute);
-
-  if (mute)
-    gst_print ("Mute: on");
-  else
-    gst_print ("Mute: off");
-  gst_print ("                  \n");
-}
-
 static gboolean
 play_bus_msg (GstBus * bus, GstMessage * msg, gpointer user_data)
 {
   GstPlay *play = user_data;
-
-  if (gst_is_video_overlay_prepare_window_handle_message (msg))
-    create_window (bus, msg, GST_PIPELINE (play->playbin));
 
   switch (GST_MESSAGE_TYPE (msg)) {
     case GST_MESSAGE_ASYNC_DONE:
@@ -813,17 +591,6 @@ play_next (GstPlay * play)
   return TRUE;
 }
 
-/* returns FALSE if we have reached the beginning of the playlist */
-static gboolean
-play_prev (GstPlay * play)
-{
-  if (play->cur_idx == 0 || play->num_uris <= 1)
-    return FALSE;
-
-  play_uri (play, play->uris[--play->cur_idx]);
-  return TRUE;
-}
-
 static void
 play_about_to_finish (GstElement * playbin, gpointer user_data)
 {
@@ -938,70 +705,6 @@ shuffle_uris (gchar ** uris, guint num)
   }
 }
 
-static void
-toggle_paused (GstPlay * play)
-{
-  if (play->desired_state == GST_STATE_PLAYING)
-    play->desired_state = GST_STATE_PAUSED;
-  else
-    play->desired_state = GST_STATE_PLAYING;
-
-  if (!play->buffering) {
-    gst_element_set_state (play->playbin, play->desired_state);
-  } else if (play->desired_state == GST_STATE_PLAYING) {
-    gst_print ("\nWill play as soon as buffering finishes)\n");
-  }
-}
-
-static void
-relative_seek (GstPlay * play, gdouble percent)
-{
-  GstQuery *query;
-  gboolean seekable = FALSE;
-  gint64 dur = -1, pos = -1, step;
-
-  g_return_if_fail (percent >= -1.0 && percent <= 1.0);
-
-  if (!gst_element_query_position (play->playbin, GST_FORMAT_TIME, &pos))
-    goto seek_failed;
-
-  query = gst_query_new_seeking (GST_FORMAT_TIME);
-  if (!gst_element_query (play->playbin, query)) {
-    gst_query_unref (query);
-    goto seek_failed;
-  }
-
-  gst_query_parse_seeking (query, NULL, &seekable, NULL, &dur);
-  gst_query_unref (query);
-
-  if (!seekable || dur <= 0)
-    goto seek_failed;
-
-  step = dur * percent;
-  if (ABS (step) < GST_SECOND)
-    step = (percent < 0) ? -GST_SECOND : GST_SECOND;
-
-  pos = pos + step;
-  if (pos > dur) {
-    if (!play_next (play)) {
-      gst_print ("\n%s\n", "Reached end of play list.");
-      g_main_loop_quit (play->loop);
-    }
-  } else {
-    if (pos < 0)
-      pos = 0;
-
-    play_do_seek (play, pos, play->rate, play->trick_mode);
-  }
-
-  return;
-
-seek_failed:
-  {
-    gst_print ("\nCould not seek.\n");
-  }
-}
-
 static gboolean
 play_set_rate_and_trick_mode (GstPlay * play, gdouble rate,
     GstPlayTrickMode mode)
@@ -1089,172 +792,6 @@ play_set_playback_rate (GstPlay * play, gdouble rate)
   }
 }
 
-static void
-play_set_relative_playback_rate (GstPlay * play, gdouble rate_step,
-    gboolean reverse_direction)
-{
-  gdouble new_rate = play->rate + rate_step;
-
-  if (reverse_direction)
-    new_rate *= -1.0;
-
-  play_set_playback_rate (play, new_rate);
-}
-
-static const gchar *
-trick_mode_get_description (GstPlayTrickMode mode)
-{
-  switch (mode) {
-    case GST_PLAY_TRICK_MODE_NONE:
-      return "normal playback, trick modes disabled";
-    case GST_PLAY_TRICK_MODE_DEFAULT:
-      return "trick mode: default";
-    case GST_PLAY_TRICK_MODE_DEFAULT_NO_AUDIO:
-      return "trick mode: default, no audio";
-    case GST_PLAY_TRICK_MODE_KEY_UNITS:
-      return "trick mode: key frames only";
-    case GST_PLAY_TRICK_MODE_KEY_UNITS_NO_AUDIO:
-      return "trick mode: key frames only, no audio";
-    default:
-      break;
-  }
-  return "unknown trick mode";
-}
-
-static GstPlayTrickMode
-play_next_trick_mode (GstPlayTrickMode trick_mode)
-{
-  switch (trick_mode) {
-  case GST_PLAY_TRICK_MODE_NONE:
-    return GST_PLAY_TRICK_MODE_DEFAULT;
-  case GST_PLAY_TRICK_MODE_DEFAULT:
-    return GST_PLAY_TRICK_MODE_DEFAULT_NO_AUDIO;
-  case GST_PLAY_TRICK_MODE_DEFAULT_NO_AUDIO:
-    return GST_PLAY_TRICK_MODE_KEY_UNITS;
-  case GST_PLAY_TRICK_MODE_KEY_UNITS:
-    return GST_PLAY_TRICK_MODE_KEY_UNITS_NO_AUDIO;
-  case GST_PLAY_TRICK_MODE_KEY_UNITS_NO_AUDIO:
-    return GST_PLAY_TRICK_MODE_LAST;
-  case GST_PLAY_TRICK_MODE_LAST:
-    break;
-  }
-  return GST_PLAY_TRICK_MODE_NONE;
-}
-
-static void
-play_switch_trick_mode (GstPlay * play)
-{
-  GstPlayTrickMode new_mode;
-  const gchar *mode_desc;
-
-  play->trick_mode = play_next_trick_mode( play->trick_mode );
-  new_mode = play->trick_mode;
-
-  if (new_mode == GST_PLAY_TRICK_MODE_LAST)
-    new_mode = GST_PLAY_TRICK_MODE_NONE;
-
-  mode_desc = trick_mode_get_description (new_mode);
-
-  if (play_set_rate_and_trick_mode (play, play->rate, new_mode)) {
-    gst_print ("Rate: %.2f (%s)                      \n", play->rate,
-        mode_desc);
-  } else {
-    gst_print ("\nCould not change trick mode to %s.\n", mode_desc);
-  }
-}
-
-static void
-play_cycle_track_selection (GstPlay * play, GstPlayTrackType track_type)
-{
-  const gchar *prop_cur, *prop_n, *prop_get, *name;
-  gint cur = -1, n = -1;
-  guint flag, cur_flags;
-
-  /* playbin3 variables */
-  GList *selected_streams = NULL;
-
-  switch (track_type) {
-    case GST_PLAY_TRACK_TYPE_AUDIO:
-      prop_get = "get-audio-tags";
-      prop_cur = "current-audio";
-      prop_n = "n-audio";
-      name = "audio";
-      flag = 0x2;
-      break;
-    case GST_PLAY_TRACK_TYPE_VIDEO:
-      prop_get = "get-video-tags";
-      prop_cur = "current-video";
-      prop_n = "n-video";
-      name = "video";
-      flag = 0x1;
-      break;
-    case GST_PLAY_TRACK_TYPE_SUBTITLE:
-      prop_get = "get-text-tags";
-      prop_cur = "current-text";
-      prop_n = "n-text";
-      name = "subtitle";
-      flag = 0x4;
-      break;
-    default:
-      return;
-  }
-
-  g_object_get (play->playbin, prop_cur, &cur, prop_n, &n, "flags",
-      &cur_flags, NULL);
-
-  if (!(cur_flags & flag))
-    cur = 0;
-  else
-    cur = (cur + 1) % (n + 1);
-
-  if (n < 1) {
-    gst_print ("No %s tracks.\n", name);
-    g_mutex_unlock (&play->selection_lock);
-  } else {
-    gchar *lcode = NULL, *lname = NULL;
-    const gchar *lang = NULL;
-    GstTagList *tags = NULL;
-
-    if (cur >= n && track_type != GST_PLAY_TRACK_TYPE_VIDEO) {
-      cur = -1;
-      gst_print ("Disabling %s.           \n", name);
-      if (cur_flags & flag) {
-        cur_flags &= ~flag;
-        g_object_set (play->playbin, "flags", cur_flags, NULL);
-      }
-    } else {
-      /* For video we only want to switch between streams, not disable it altogether */
-      if (cur >= n)
-        cur = 0;
-
-      if (!(cur_flags & flag) && track_type != GST_PLAY_TRACK_TYPE_VIDEO) {
-        cur_flags |= flag;
-        g_object_set (play->playbin, "flags", cur_flags, NULL);
-      }
-      g_signal_emit_by_name (play->playbin, prop_get, cur, &tags);
-
-      if (tags != NULL) {
-        if (gst_tag_list_get_string (tags, GST_TAG_LANGUAGE_NAME, &lname))
-          lang = lname;
-        gst_tag_list_unref (tags);
-      }
-      if (lang != NULL)
-        gst_print ("Switching to %s track %d of %d (%s).\n", name, cur + 1, n,
-            lang);
-      else
-        gst_print ("Switching to %s track %d of %d.\n", name, cur + 1, n);
-    }
-    g_free (lcode);
-    g_free (lname);
-    g_mutex_unlock (&play->selection_lock);
-
-    g_object_set (play->playbin, prop_cur, cur, NULL);
-  }
-
-  if (selected_streams)
-    g_list_free (selected_streams);
-}
-
 int
 main (int argc, char **argv)
 {
@@ -1275,7 +812,6 @@ main (int argc, char **argv)
   GError *err = NULL;
   GOptionContext *ctx;
   gchar *playlist_file = NULL;
-  gchar *emit = NULL;
   GOptionEntry options[] = {
     {"verbose", 'v', 0, G_OPTION_ARG_NONE, &verbose,
         "Output status information and property notifications", NULL},
@@ -1300,8 +836,6 @@ main (int argc, char **argv)
         "Playlist file containing input media files", NULL},
     {"quiet", 'q', 0, G_OPTION_ARG_NONE, &quiet,
         "Do not print any output (apart from errors)", NULL},
-    {"emit", 0, 0, G_OPTION_ARG_STRING, &emit,
-        "Emit a dbus signal (requires running player)", NULL},
     {G_OPTION_REMAINING, 0, 0, G_OPTION_ARG_FILENAME_ARRAY, &filenames, NULL},
     {NULL}
   };
@@ -1336,12 +870,6 @@ main (int argc, char **argv)
     g_free (video_sink);
     g_free (playlist_file);
 
-    return 0;
-  }
-
-  /* DBus client */
-  if (emit != NULL) {
-    client_send_signal(emit);
     return 0;
   }
 
@@ -1410,12 +938,6 @@ main (int argc, char **argv)
   if (play == NULL) {
     gst_printerr ("Failed to create 'playbin' element. Check your GStreamer installation.\n");
     return EXIT_FAILURE;
-  }
-
-  /* Set up the DBus server */
-  if (!server_setup (play)) {
-	  gst_printerr ("Failed to set up the DBus server.\n");
-	  return EXIT_FAILURE;
   }
 
   /* play */
